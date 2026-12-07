@@ -14,6 +14,10 @@ section named after the tag as the release notes; how to cut a release:
   after about 5 s ("Wave stopped: DMM changed") and the logger delivered no
   samples (#331). The stream now locks on them, at about a third of the CPU
   it took before.
+- **Generator output frozen by the Wave view at 1 ms/div**: at every
+  multiple of 5 kHz (the generator's fastest sample rate) the output stopped
+  at a constant level as soon as the Wave view at 1 ms/div or the
+  76.8 kS/s logger ran, until the generator was set again.
 
 ## v0.4.1 (2026-11-06)
 
