@@ -1659,6 +1659,16 @@ To open it:
 - Timebase: 1 ms/div to 50 s/div. Sample rate: 76 800/s at 1 ms/div, down
   to 1200/s from 200 ms/div. Opens at 10 ms/div the first time, then at the
   timebase you last used in it (until you switch the meter off).
+- Bandwidth: the multimeter chip filters each sample, so the view shows
+  signals up to about a quarter of its sample rate. The bar at the top
+  shows it while the view runs: **BW 20.0kHz** at 1 ms/div, **BW 10.0kHz**
+  at 2 ms/div. From 5 ms/div the view samples at 38 400/s and draws the
+  minimum and maximum of each short block (peak detect, **PK 10.0kHz**): a
+  faster signal shows as a filled band from its minimum to its maximum, not
+  as a flat line at its mean. In peak detect Vpp, Vmax and Vmin are those of
+  the band; frequency, period, duty and widths show **--** when the signal
+  is faster than the timebase can resolve, and Vrms of such a band is only
+  approximate. Take its frequency at 1 or 2 ms/div.
 - Coupling: AC V is AC-coupled; tap the first block's title to
   switch between the DC V and the AC V signal path. AC mV and the current
   paths are DC-coupled. DC A uses the AC A path (DC-coupled).

@@ -7,6 +7,17 @@ section named after the tag as the release notes; how to cut a release:
 
 ## Unreleased
 
+### Changed
+
+- **Wave view: peak detect from 5 ms/div.** A signal faster than the
+  timebase's band (for example 5 kHz at 20 ms/div) was a flat line at its
+  mean and looked like DC. From 5 ms/div the view now samples at 38 400/s
+  and draws each block's minimum and maximum, so such a signal shows as a
+  filled band. The bar at the top shows the band while the view runs
+  (**BW 20.0kHz**, **BW 10.0kHz**, **PK 10.0kHz**); in peak detect the
+  frequency and other timing items show **--** for a signal faster than
+  the timebase can resolve (#337).
+
 ## v0.4.1 (2026-11-06)
 
 A bug-fix release: an update or a restart from the scope or generator page
