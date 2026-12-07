@@ -662,6 +662,34 @@ pub const fn wave_fs_for(tb: usize) -> u32 {
     }
 }
 
+/// Peak detect (#337): below this rung the Wave view's stream runs at this
+/// rate and the record keeps one min / max pair per block of
+/// `2 * WAVE_PEAK_FS / fs` stream samples, so it keeps its rate `fs` and
+/// length. The rungs' sinc^3 band ends at ~0.26 x the rate (1.2 kHz at 4800
+/// S/s): a 5 kHz square at 20 ms/div was a flat line at its mean. 38 400
+/// S/s widens the band to ~10 kHz and runs on every unit (76 800 needs the
+/// hybrid frames, 11.12 / 11.13).
+pub const WAVE_PEAK_FS: u32 = 38400;
+
+/// The AD2 rate the Wave view streams at for the record rate `fs`.
+pub const fn wave_stream_fs(fs: u32) -> u32 {
+    if fs < WAVE_PEAK_FS { WAVE_PEAK_FS } else { fs }
+}
+
+/// Stream samples per record pair for the record rate `fs` (1: no peak
+/// detect, one record sample per stream sample). A power of two (8 .. 64).
+pub const fn wave_block(fs: u32) -> u32 {
+    if fs < WAVE_PEAK_FS { 2 * WAVE_PEAK_FS / fs } else { 1 }
+}
+
+/// The Wave view's -3 dB band at the record rate `fs` (the stream's sinc^3,
+/// ~0.26 x its rate, rounded as shown: 20 kHz at 76 800, 10 kHz at 38 400)
+/// and whether it is peak detect: the record bar's `BW` / `PK` text.
+pub const fn wave_band(fs: u32) -> (u32, bool) {
+    let sfs = wave_stream_fs(fs);
+    (sfs / 3840 * 1000, sfs != fs)
+}
+
 /// The sample rate (S/s) timebase `tb` gives: MCX, or the Wave view's
 /// stream (`wave`); `Scope::sample_rate` (ACQ:SRAT?) at that timebase.
 pub fn tb_rate(tb: usize, wave: bool) -> u32 {
@@ -799,7 +827,15 @@ struct Wave {
     fs: u32,
     restart: bool,
     live: bool,
-    /// Samples drained this stream (= the ring / ISR sample index, u64),
+    /// The stream's rate (`wave_stream_fs`), stream samples per record pair
+    /// (`wave_block`, 1: none), stream samples drained (the ring / ISR
+    /// index), the current block's min / max and whether its max came last
+    /// (the pair's order: the later extreme second).
+    sfs: u32,
+    blk: u32,
+    stot: u64,
+    pacc: (u16, u16, bool),
+    /// Record samples drained this stream (= the ring / ISR sample index, u64),
     /// the index stored at packed slot 0 (slot of n = (n - slot0) % PCAP), the
     /// first index of the current record (after a resync), the ring's drop
     /// count seen.
@@ -849,6 +885,10 @@ impl Wave {
         fs: 4800,
         restart: false,
         live: false,
+        sfs: wave_stream_fs(4800),
+        blk: wave_block(4800),
+        stot: 0,
+        pacc: (u16::MAX, 0, false),
         tot: 0,
         slot0: 0,
         first: 0,
@@ -1359,6 +1399,8 @@ impl Scope {
             let fs = wave_fs_for(s.tb);
             if fs != wv().fs {
                 wv().fs = fs;
+                wv().sfs = wave_stream_fs(fs);
+                wv().blk = wave_block(fs);
                 wv().restart = true;
                 wv().live = false;
             }
@@ -3015,14 +3057,21 @@ impl Scope {
     pub fn take_wave_restart(&mut self) -> Option<u32> {
         if self.wave && wv().restart {
             wv().restart = false;
-            return Some(wv().fs);
+            return Some(wv().sfs);
         }
         None
     }
 
-    /// Rate the wave view wants (0 = none).
+    /// Stream rate the wave view wants (0 = none; peak detect: above the
+    /// record's rate, `wave_stream_fs`).
     pub fn wave_fs(&self) -> u32 {
-        if self.wave { wv().fs } else { 0 }
+        if self.wave { wv().sfs } else { 0 }
+    }
+
+    /// The record bar's band text while the wave view runs: (Hz, peak
+    /// detect); None outside it.
+    pub fn wave_band(&self) -> Option<(u32, bool)> {
+        self.wave.then(|| wave_band(wv().fs))
     }
 
     /// The stream was (re)started at `wave_fs` with a fresh ring (index 0).
@@ -3030,6 +3079,7 @@ impl Scope {
         let w = wv();
         // A new ring: every index (record, trigger) starts again at 0.
         (w.tot, w.slot0, w.first, w.dropped, w.seen, w.next_min) = (0, 0, 0, 0, 0, 0);
+        (w.stot, w.pacc) = (0, (u16::MAX, 0, false));
         let long = self.long_rec();
         crate::cring::reset(wv().fs <= PK_FS && long);
         (w.pend, w.ready, w.gen) = (None, None, 0);
@@ -3056,7 +3106,10 @@ impl Scope {
         if wv().stale {
             let n = src.drain(&mut |_| {});
             let w = wv();
-            w.tot += n as u64;
+            // A partial block goes on from here (its pair from the rest).
+            w.stot += n as u64;
+            w.pacc = (u16::MAX, 0, false);
+            w.tot = rec_of(w.stot, w.blk);
             w.slot0 = w.tot;
             w.first = w.tot;
             crate::cring::reset(w.fs <= PK_FS && self.long_rec());
@@ -3078,7 +3131,8 @@ impl Scope {
             // clamped to the record (CAP), so from 5 s/div (1200 S/s) every
             // slower timebase rolled at the 2 s/div speed (device d8e249d:
             // ~20 px/s at 2, 20 and 50 s/div). Roll keeps no record.
-            let full = 25_000u64 * w.fs as u64 / TB[self.s.tb].0.max(1) as u64;
+            // From the stream's samples: peak detect at roll too.
+            let full = 25_000u64 * w.sfs as u64 / TB[self.s.tb].0.max(1) as u64;
             w.per = (full / COLS as u64).clamp(1, u32::MAX as u64) as u32;
             w.racc = (u16::MAX, 0);
             w.rn = 0;
@@ -3088,7 +3142,7 @@ impl Scope {
             w.gen = 0;
         } else {
             let st = self.s;
-            let (wlo, whi) = crate::trigsoft::pulse_window(st.pcond, st.pwidth * w.fs as f32);
+            let (wlo, whi) = crate::trigsoft::pulse_window(st.pcond, st.pwidth * w.sfs as f32);
             let c = crate::trigsoft::StreamCfg {
                 ttype: st.ttype,
                 rising: st.rising,
@@ -3098,8 +3152,9 @@ impl Scope {
                 whi,
             };
             // Single: the first event after the pre-trigger history; the
-            // others pick from the event list (`wave_frame`).
-            let min = if st.mode == TrigMode::Single { wv().first + pre as u64 } else { 0 };
+            // others pick from the event list (`wave_frame`). The ISR
+            // counts stream samples.
+            let min = if st.mode == TrigMode::Single { str_of(wv().first + pre as u64, wv().blk) } else { 0 };
             wv().gen = src.set_trigger(&c, min as u32);
             wv().seen = src.event_count();
         }
@@ -3128,10 +3183,29 @@ impl Scope {
         let mut tot = w.tot;
         let roll = self.rolling;
         let (per, mut acc, mut rn) = (w.per, w.racc, w.rn);
+        let (blk, mut stot, mut pacc) = (w.blk as u64, w.stot, w.pacc);
         src.drain(&mut |raw| {
             let c = crate::trigsoft::ad2_code10(raw) as u16;
-            crate::cring::push(c);
-            tot += 1;
+            stot += 1;
+            if blk <= 1 {
+                crate::cring::push(c);
+                tot += 1;
+            } else {
+                // Peak detect: the block's min and max, in time order.
+                if c < pacc.0 {
+                    (pacc.0, pacc.2) = (c, false);
+                }
+                if c > pacc.1 {
+                    (pacc.1, pacc.2) = (c, true);
+                }
+                if stot & (blk - 1) == 0 {
+                    let (a, b) = if pacc.2 { (pacc.0, pacc.1) } else { (pacc.1, pacc.0) };
+                    crate::cring::push(a);
+                    crate::cring::push(b);
+                    tot += 2;
+                    pacc = (u16::MAX, 0, false);
+                }
+            }
             if roll {
                 acc = (acc.0.min(c), acc.1.max(c));
                 rn += 1;
@@ -3143,7 +3217,7 @@ impl Scope {
                 }
             }
         });
-        (w.tot, w.racc, w.rn) = (tot, acc, rn);
+        (w.tot, w.racc, w.rn, w.stot, w.pacc) = (tot, acc, rn, stot, pacc);
     }
 
     /// Oldest index in BUF.
@@ -3221,10 +3295,12 @@ impl Scope {
         }
         let (pre, post) = self.hw_split();
         let (tot, oldest) = (wv().tot, self.wave_oldest());
-        let tail = tot as u32;
-        // ISR index (u32, the ring's) -> record index; an event of a sample
-        // pushed after the drain is ahead of `tot`.
-        let abs = |i: u32| (tot as i64 - tail.wrapping_sub(i) as i32 as i64).max(0) as u64;
+        let (stot, blk) = (wv().stot, wv().blk);
+        let tail = stot as u32;
+        // ISR index (u32, the ring's stream samples) -> record index (peak
+        // detect: its block's pair); an event of a sample pushed after the
+        // drain is ahead of `tot`.
+        let abs = |i: u32| rec_of((stot as i64 - tail.wrapping_sub(i) as i32 as i64).max(0) as u64, blk);
         let ok = |t: u64, nm: u64| t >= nm && t >= oldest + pre as u64;
         if self.s.mode == TrigMode::Single {
             if let Some(t) = src.first(wv().gen).map(abs) {
@@ -3302,6 +3378,17 @@ impl Scope {
         }
         true
     }
+}
+
+/// Stream sample index -> record index (`wave_block` `blk`: the first of its
+/// block's pair).
+fn rec_of(s: u64, blk: u32) -> u64 {
+    if blk <= 1 { s } else { s / blk as u64 * 2 }
+}
+
+/// Record index -> the stream index of its block's first sample.
+fn str_of(r: u64, blk: u32) -> u64 {
+    if blk <= 1 { r } else { r / 2 * blk as u64 }
 }
 
 /// Debug: latch word, record DMA count left, first sample, GPIOB IDR.
